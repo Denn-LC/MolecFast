@@ -1,0 +1,3 @@
+[submodule "external/FasterLBLRTM"]
+	path = external/FasterLBLRTM
+	url = https://github.com/SeamusMullan/FasterLBLRTM.git
