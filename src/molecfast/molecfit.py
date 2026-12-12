@@ -9,7 +9,23 @@ from astropy.io import fits
 
 ESO = Path(os.environ.get("ESO_ROOT", Path.home() / "Software/ESO/reinstall/install"))
 CALIB = ESO / "calib/molecfit-4.4.4"
-CONFIG = Path(__file__).resolve().parents[2] / "config/molecfit"
+ROOT = Path(__file__).resolve().parents[2]
+CONFIG = ROOT / "config/molecfit"
+FAST = ROOT / "build/fasterlblrtm"
+FAST_LBLRTM = ROOT / "external/FasterLBLRTM/dist/lblrtm"
+
+
+def make_prefix(prefix, lblrtm):
+    """Shadow TELLURICCORR_PATH: bin/lblrtm -> lblrtm, bin/lnfl -> ESO's lnfl."""
+    for target in (lblrtm, ESO / "bin/lnfl"):
+        if not Path(target).is_file():
+            raise FileNotFoundError(f"missing executable: {target}")
+    (prefix / "bin").mkdir(parents = True, exist_ok = True)
+    for name, target in (("lblrtm", lblrtm), ("lnfl", ESO / "bin/lnfl")):
+        link = prefix / "bin" / name
+        link.unlink(missing_ok = True)
+        link.symlink_to(target)
+    return prefix
 
 
 def run_recipe(name, work, files, *options):
@@ -18,6 +34,9 @@ def run_recipe(name, work, files, *options):
 
     env = os.environ.copy()
     env["PATH"] = f"{ESO / 'bin'}{os.pathsep}{env['PATH']}"
+    # Sarah's measured optimum under molecfit's parallel calls; stock LBLRTM ignores these
+    env.setdefault("FASTER_LBLRTM_LAYER_THREADS", "4")
+    env.setdefault("FASTER_LBLRTM_PLOT_THREADS", "4")
 
     subprocess.run([
         ESO / "bin/esorex",
@@ -32,22 +51,32 @@ def run_recipe(name, work, files, *options):
        stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True)
 
 
-def attach_telluric_data(product, table):
+def attach_table(product, table, name):
     with fits.open(product, mode = "update") as hdus:
-        if "TELLURIC_DATA" not in hdus:
+        if name not in hdus:
             with fits.open(table) as tables:
-                corrected_flux = tables[1].copy()
-                corrected_flux.name = "TELLURIC_DATA"
-                hdus.append(corrected_flux)
+                extension = tables[1].copy()
+                extension.name = name
+                hdus.append(extension)
 
 
-def run_molecfit(source, star_id):
-    source = source.resolve()
+def run_molecfit(source, star_id, telluriccorr_path = None):
+    """telluriccorr_path: prefix holding bin/lblrtm and bin/lnfl; None = FasterLBLRTM, ESO = stock."""
+    if telluriccorr_path is None:
+        telluriccorr_path = make_prefix(FAST, FAST_LBLRTM)
+    source = Path(source).resolve()
     corrected = Path("data/processed") / star_id / f"{source.stem}_corrected.fits"
     corrected.parent.mkdir(parents = True, exist_ok = True)
 
-    with TemporaryDirectory(dir = corrected.parent) as folder:
+    # CPL stores TELLURICCORR_PATH in one FITS card (max 33 chars) and calctrans reads it back,
+    # so hand molecfit a short /tmp symlink to the real prefix
+    with TemporaryDirectory(dir = corrected.parent) as folder, \
+         TemporaryDirectory(prefix = "mf-", dir = "/tmp") as short:
         work = Path(folder).resolve()
+        link = Path(short) / "p"
+        link.symlink_to(Path(telluriccorr_path).resolve())
+        if len(str(link)) > 33:
+            raise ValueError(f"TELLURICCORR_PATH too long for a FITS card: {link}")
         rescaled = work / f"{source.stem}_rescaled.fits"
 
         with fits.open(source, memmap = False) as hdus:
@@ -71,7 +100,8 @@ def run_molecfit(source, star_id):
             (CALIB / "XSHOOTER_NIR_molecules.fits", "MOLECULES"),
             (CALIB / "XSHOOTER_NIR_range_wl_inc.fits", "WAVE_INCLUDE"),
             (CALIB / "XSHOOTER_NIR_range_pix_exc.fits", "PIXEL_EXCLUDE"),
-        ], f"--SLIT_WIDTH_VALUE={slit}")
+        ], f"--SLIT_WIDTH_VALUE={slit}",
+           f"--TELLURICCORR_PATH={link}")
 
         run_recipe("molecfit_calctrans", work, [
             (source, "SCIENCE"),
@@ -90,7 +120,8 @@ def run_molecfit(source, star_id):
         ])
 
         product = work / f"SCIENCE_TELLURIC_CORR_{source.name}"
-        attach_telluric_data(product, work / "TELLURIC_DATA.fits")
+        attach_table(product, work / "TELLURIC_DATA.fits", "TELLURIC_DATA")
+        attach_table(product, work / "BEST_FIT_PARAMETERS.fits", "BEST_FIT_PARAMETERS")
         product.replace(corrected)
 
     return corrected

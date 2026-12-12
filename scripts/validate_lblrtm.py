@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Run molecfit with stock LBLRTM and FasterLBLRTM on one spectrum and compare them over the full range.
+
+usage: validate_lblrtm.py SPECTRUM [--reference CORRECTED.fits] [--tol 1e-3] [--reuse]
+Exits non-zero if an executable check fails or stock-vs-fast max|d mtrans| >= tol.
+"""
+import argparse
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+from astropy.io import fits
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from molecfast.molecfit import ESO, FAST_LBLRTM, ROOT, make_prefix, run_molecfit  # noqa: E402
+
+# Logs the resolved binary and the calling molecfit recipe (from the esorex ancestor), then runs it.
+WRAPPER = """#!/bin/sh
+p=$$; r=unknown
+while [ "$p" -gt 1 ]; do
+  c=$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)
+  case "$c" in *esorex*molecfit_*) r=$(printf '%s\\n' "$c" | grep -o 'molecfit_[a-z]*' | tail -n 1); break;; esac
+  p=$(awk '{{print $4}}' /proc/$p/stat)
+done
+echo "$(readlink -f '{target}') $r" >> '{log}'
+exec '{target}' "$@"
+"""
+
+
+def traced_prefix(label, target):
+    prefix = make_prefix(ROOT / f"build/validate-{label}", target)
+    log = prefix / "calls.log"
+    log.unlink(missing_ok = True)
+    wrapper = prefix / "bin/lblrtm"
+    wrapper.unlink()
+    wrapper.write_text(WRAPPER.format(target = Path(target).resolve(), log = log))
+    wrapper.chmod(0o755)
+    return prefix, log
+
+
+def check_calls(label, log, expected):
+    calls = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+    binaries = Counter(b for b, _ in calls)
+    recipes = Counter(r for _, r in calls)
+    print(f"[{label}] lblrtm calls: {dict(recipes)}  binaries: {dict(binaries)}")
+    errors = []
+    if set(binaries) != {str(Path(expected).resolve())}:
+        errors.append(f"{label}: expected only {expected}, got {dict(binaries)}")
+    for recipe in ("molecfit_model", "molecfit_calctrans"):
+        if not recipes[recipe]:
+            errors.append(f"{label}: no lblrtm calls from {recipe}")
+    if recipes["unknown"]:
+        errors.append(f"{label}: {recipes['unknown']} calls not attributed to a recipe")
+    return errors
+
+
+def load(path):
+    with fits.open(path) as h:
+        s, t = h["SPECTRUM"].data, h["TELLURIC_DATA"].data
+        d = {
+            "wave": np.array(s["WAVE"][0], float),
+            "flux": np.array(s["FLUX"][0], float),
+            "qual": np.array(s["QUAL"][0]),
+            "lambda": np.array(t["lambda"], float),
+            "mlambda": np.array(t["mlambda"], float),
+            "mtrans": np.array(t["mtrans"], float),
+        }
+        d["fit"] = {p: (v, u) for p, v, u in h["BEST_FIT_PARAMETERS"].data} if "BEST_FIT_PARAMETERS" in h else {}
+    return d
+
+
+def stats(x):
+    return (np.nanmax(x), np.sqrt(np.nanmean(x ** 2)), np.nanmedian(x), np.nanpercentile(x, 99)) if x.size else (np.nan,) * 4
+
+
+def compare(name, a, b, tol, detail = True):
+    """a is the baseline (its transmission defines the masks). Returns max|d mtrans| over finite pixels."""
+    print(f"\n=== {name} ===")
+    for key in ("wave", "lambda", "mlambda"):
+        same = a[key].shape == b[key].shape and np.array_equal(a[key], b[key])
+        diff = "" if same or a[key].shape != b[key].shape else f" max|d|={np.max(np.abs(a[key] - b[key])):.3e}"
+        print(f"grid {key:8s}: {'identical' if same else 'DIFFERENT'}{diff}")
+    if a["mtrans"].shape != b["mtrans"].shape:
+        print("shape mismatch, cannot compare pixels")
+        return np.inf
+
+    T = a["mtrans"]
+    dm = np.abs(T - b["mtrans"])
+    finite_t = np.isfinite(dm)
+    valid = finite_t & (a["qual"] == 0) & (b["qual"] == 0) & np.isfinite(a["flux"]) & np.isfinite(b["flux"])
+    usable, low, opaque = valid & (T >= 0.2), valid & (T >= 0.01) & (T < 0.2), valid & (T < 0.01)
+    scale = np.nanmedian(np.abs(a["flux"][valid]))
+    df = np.abs(a["flux"] - b["flux"])
+    with np.errstate(divide = "ignore", invalid = "ignore"):
+        rel = df / np.abs(a["flux"])
+
+    print(f"pixels: {T.size}  finite mtrans: {finite_t.sum()}  valid (QUAL=0, finite flux): {valid.sum()}  "
+          f"usable T>=0.2: {usable.sum()}  low 0.01-0.2: {low.sum()}  opaque <0.01: {opaque.sum()}")
+    max_dt, rms, _, _ = stats(dm[finite_t])
+    print(f"mtrans all finite px : max|d|={max_dt:.3e} rms={rms:.3e}  n>{tol:g}: {(dm[finite_t] >= tol).sum()}")
+    mxv, rmsv, _, _ = stats(dm[valid])
+    print(f"mtrans valid px      : max|d|={mxv:.3e} rms={rmsv:.3e}")
+    m, _, med, p99 = stats(rel[usable])
+    print(f"flux usable (rel)    : median={med:.2e} p99={p99:.2e} max={m:.2e}")
+    for lbl, mask in (("low", low), ("opaque", opaque)):
+        m, _, med, p99 = stats(df[mask] / scale)
+        print(f"flux {lbl:6s} (|d|/med|f|): median={med:.2e} p99={p99:.2e} max={m:.2e}")
+
+    if detail:
+        print(f"\n{'nm':>11s} {'n_valid':>7s} {'n_usable':>8s} {'max|dT|':>9s} {'rms dT':>9s} {'rel dF med':>10s} {'rel dF p99':>10s} {'n>tol':>5s}")
+        edges = np.arange(np.floor(a["wave"].min() / 100) * 100, a["wave"].max() + 100, 100)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            inb = (a["wave"] >= lo) & (a["wave"] < hi)
+            mx, rms, _, _ = stats(dm[inb & finite_t])
+            _, _, med, p99 = stats(rel[inb & usable])
+            print(f"{lo:5.0f}-{hi:5.0f} {(inb & valid).sum():7d} {(inb & usable).sum():8d} {mx:9.2e} {rms:9.2e} "
+                  f"{med:10.2e} {p99:10.2e} {(dm[inb & finite_t] >= tol).sum():5d}")
+        worst = np.argsort(np.where(finite_t, dm, -1))[::-1][:10]
+        print("\nworst pixels by |d mtrans|:  nm  T_a  T_b  |dT|  QUAL")
+        for i in worst:
+            print(f"  {a['wave'][i]:9.3f} {T[i]:.5f} {b['mtrans'][i]:.5f} {dm[i]:.2e} {a['qual'][i]}")
+
+        keys = [k for k in a["fit"] if k in b["fit"]]
+        if keys:
+            print(f"\n{'parameter':28s} {'a':>16s} {'b':>16s} {'d':>11s} {'d/sigma':>8s}")
+            for k in keys:
+                (va, ua), (vb, _) = a["fit"][k], b["fit"][k]
+                sig = f"{(vb - va) / ua:8.2f}" if ua else ""
+                print(f"{k:28s} {va:16.8g} {vb:16.8g} {vb - va:11.3e} {sig}")
+    return max_dt
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("spectrum", type = Path)
+    ap.add_argument("--reference", type = Path)
+    ap.add_argument("--tol", type = float, default = 1e-3)
+    ap.add_argument("--reuse", action = "store_true", help = "compare existing products, skip molecfit runs")
+    args = ap.parse_args()
+
+    products, times, errors = {}, {}, []
+    for label, target in (("stock", ESO / "bin/lblrtm"), ("fast", FAST_LBLRTM)):
+        if args.reuse:
+            products[label] = Path("data/processed/validation") / label / f"{args.spectrum.stem}_corrected.fits"
+            continue
+        prefix, log = traced_prefix(label, target)
+        start = time.perf_counter()
+        products[label] = run_molecfit(args.spectrum, f"validation/{label}", prefix)
+        times[label] = time.perf_counter() - start
+        print(f"[{label}] wall time {times[label]:.1f} s -> {products[label]}")
+        errors += check_calls(label, log, target)
+    if times:
+        print(f"speed-up stock/fast: {times['stock'] / times['fast']:.2f}x")
+
+    stock, fast = load(products["stock"]), load(products["fast"])
+    max_dt = compare("stock vs fast (tolerance applies)", stock, fast, args.tol)
+
+    if args.reference:
+        print("\n######## reference comparisons (informational, no tolerance) ########")
+        ref = load(args.reference)
+        for label, run in (("stock", stock), ("fast", fast)):
+            compare(f"reference vs {label}", ref, run, args.tol, detail = False)
+            if "best_chi2" in ref["fit"] and "best_chi2" in run["fit"]:
+                print(f"best_chi2: reference {ref['fit']['best_chi2'][0]:.5f}  {label} {run['fit']['best_chi2'][0]:.5f}")
+
+    if not max_dt < args.tol:
+        errors.append(f"stock vs fast max|d mtrans| = {max_dt:.3e} >= tol {args.tol:g}")
+    print("\nRESULT:", "PASS" if not errors else "FAIL\n  " + "\n  ".join(errors))
+    sys.exit(bool(errors))
+
+
+if __name__ == "__main__":
+    main()
