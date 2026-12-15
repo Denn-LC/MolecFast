@@ -2,19 +2,25 @@
 """Run molecfit with stock LBLRTM and FasterLBLRTM on one spectrum and compare them over the full range.
 
 usage: validate_lblrtm.py SPECTRUM [--reference CORRECTED.fits] [--tol 1e-3] [--reuse]
-Exits non-zero if an executable check fails or stock-vs-fast max|d mtrans| >= tol.
+Exits non-zero if an executable check fails or stock-vs-fast max|d mtrans| >= tol, either end to end
+or with calctrans rerun on stock's fixed fit parameters (isolates LBLRTM from fit convergence).
 """
 import argparse
+import shutil
 import sys
 import time
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from astropy.io import fits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from molecfast.molecfit import ESO, FAST_LBLRTM, ROOT, make_prefix, run_molecfit  # noqa: E402
+from molecfast.molecfit import (ESO, FAST_LBLRTM, MODEL_PRODUCTS, ROOT, make_prefix,  # noqa: E402
+                                run_calctrans, run_molecfit, short_prefix)
+
+MODEL = ROOT / "build/validate-model"
 
 # Logs the resolved binary and the calling molecfit recipe (from the esorex ancestor), then runs it.
 WRAPPER = """#!/bin/sh
@@ -40,7 +46,7 @@ def traced_prefix(label, target):
     return prefix, log
 
 
-def check_calls(label, log, expected):
+def check_calls(label, log, expected, recipes_needed = ("molecfit_model", "molecfit_calctrans")):
     calls = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
     binaries = Counter(b for b, _ in calls)
     recipes = Counter(r for _, r in calls)
@@ -48,12 +54,28 @@ def check_calls(label, log, expected):
     errors = []
     if set(binaries) != {str(Path(expected).resolve())}:
         errors.append(f"{label}: expected only {expected}, got {dict(binaries)}")
-    for recipe in ("molecfit_model", "molecfit_calctrans"):
+    for recipe in recipes_needed:
         if not recipes[recipe]:
             errors.append(f"{label}: no lblrtm calls from {recipe}")
     if recipes["unknown"]:
         errors.append(f"{label}: {recipes['unknown']} calls not attributed to a recipe")
     return errors
+
+
+def fixed_calctrans(source, label, target):
+    """Rerun calctrans on stock's saved model products with target as lblrtm; returns mtrans and check errors."""
+    prefix, log = traced_prefix(f"fixed-{label}", target)
+    with TemporaryDirectory(dir = ROOT / "build") as folder, TemporaryDirectory(prefix = "mf-", dir = "/tmp") as short:
+        work, link = Path(folder), short_prefix(prefix, short)
+        for name in MODEL_PRODUCTS:
+            shutil.copy(MODEL / f"{name}.fits", work)
+            with fits.open(work / f"{name}.fits", mode = "update") as hdus:
+                for hdu in hdus:
+                    if "ESO DRS MF PARAM TELLURICCORR_PATH" in hdu.header:
+                        hdu.header["ESO DRS MF PARAM TELLURICCORR_PATH"] = str(link)
+        run_calctrans(Path(source).resolve(), work)
+        mtrans = np.array(fits.getdata(work / "TELLURIC_DATA.fits")["mtrans"], float)
+    return mtrans, check_calls(f"fixed-{label}", log, target, ("molecfit_calctrans",))
 
 
 def load(path):
@@ -147,7 +169,8 @@ def main():
             continue
         prefix, log = traced_prefix(label, target)
         start = time.perf_counter()
-        products[label] = run_molecfit(args.spectrum, f"validation/{label}", prefix)
+        products[label] = run_molecfit(args.spectrum, f"validation/{label}", prefix,
+                                       keep = MODEL if label == "stock" else None)
         times[label] = time.perf_counter() - start
         print(f"[{label}] wall time {times[label]:.1f} s -> {products[label]}")
         errors += check_calls(label, log, target)
@@ -156,6 +179,21 @@ def main():
 
     stock, fast = load(products["stock"]), load(products["fast"])
     max_dt = compare("stock vs fast (tolerance applies)", stock, fast, args.tol)
+
+    print("\n=== stock vs fast, calctrans on stock's fixed fit parameters (tolerance applies) ===")
+    if MODEL.exists():
+        fixed = {}
+        for label, target in (("stock", ESO / "bin/lblrtm"), ("fast", FAST_LBLRTM)):
+            fixed[label], errs = fixed_calctrans(args.spectrum, label, target)
+            errors += errs
+        d = np.abs(fixed["stock"] - fixed["fast"])
+        max_fixed = np.nanmax(d)
+        print(f"mtrans: max|d|={max_fixed:.3e} rms={np.sqrt(np.nanmean(d ** 2)):.3e}  n>={args.tol:g}: {(d >= args.tol).sum()}")
+        print(f"stock fixed rerun reproduces stock product: {np.array_equal(fixed['stock'], stock['mtrans'])}")
+        if not max_fixed < args.tol:
+            errors.append(f"fixed-parameter stock vs fast max|d mtrans| = {max_fixed:.3e} >= tol {args.tol:g}")
+    else:
+        errors.append(f"fixed-parameter check not run: {MODEL} missing (run once without --reuse)")
 
     if args.reference:
         print("\n######## reference comparisons (informational, no tolerance) ########")
@@ -166,7 +204,7 @@ def main():
                 print(f"best_chi2: reference {ref['fit']['best_chi2'][0]:.5f}  {label} {run['fit']['best_chi2'][0]:.5f}")
 
     if not max_dt < args.tol:
-        errors.append(f"stock vs fast max|d mtrans| = {max_dt:.3e} >= tol {args.tol:g}")
+        errors.append(f"end-to-end stock vs fast max|d mtrans| = {max_dt:.3e} >= tol {args.tol:g}")
     print("\nRESULT:", "PASS" if not errors else "FAIL\n  " + "\n  ".join(errors))
     sys.exit(bool(errors))
 

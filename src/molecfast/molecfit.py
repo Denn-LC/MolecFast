@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "config/molecfit"
 FAST = ROOT / "build/fasterlblrtm"
 FAST_LBLRTM = ROOT / "external/FasterLBLRTM/dist/lblrtm"
+MODEL_PRODUCTS = ("ATM_PARAMETERS", "BEST_FIT_PARAMETERS", "MODEL_MOLECULES")
 
 
 def make_prefix(prefix, lblrtm):
@@ -26,6 +28,16 @@ def make_prefix(prefix, lblrtm):
         link.unlink(missing_ok = True)
         link.symlink_to(target)
     return prefix
+
+
+def short_prefix(prefix, folder):
+    """CPL stores TELLURICCORR_PATH in one FITS card (max 33 chars) and calctrans reads it back,
+    so molecfit gets a short symlink in folder pointing to the real prefix."""
+    link = Path(folder) / "p"
+    link.symlink_to(Path(prefix).resolve())
+    if len(str(link)) > 33:
+        raise ValueError(f"TELLURICCORR_PATH too long for a FITS card: {link}")
+    return link
 
 
 def run_recipe(name, work, files, *options):
@@ -60,23 +72,29 @@ def attach_table(product, table, name):
                 hdus.append(extension)
 
 
-def run_molecfit(source, star_id, telluriccorr_path = None):
-    """telluriccorr_path: prefix holding bin/lblrtm and bin/lnfl; None = FasterLBLRTM, ESO = stock."""
+def run_calctrans(source, work):
+    """Uses the model products in work; lblrtm comes from their TELLURICCORR_PATH header."""
+    run_recipe("molecfit_calctrans", work, [
+        (source, "SCIENCE"),
+        *((work / f"{name}.fits", name) for name in MODEL_PRODUCTS),
+        (CALIB / "XSHOOTER_NIR_mapping_atmospheric.fits", "MAPPING_ATMOSPHERIC"),
+        (CALIB / "XSHOOTER_NIR_mapping_convolve.fits", "MAPPING_CONVOLVE"),
+    ])
+
+
+def run_molecfit(source, star_id, telluriccorr_path = None, keep = None):
+    """telluriccorr_path: prefix holding bin/lblrtm and bin/lnfl; None = FasterLBLRTM, ESO = stock.
+    keep: optional folder to save the molecfit_model products in."""
     if telluriccorr_path is None:
         telluriccorr_path = make_prefix(FAST, FAST_LBLRTM)
     source = Path(source).resolve()
     corrected = Path("data/processed") / star_id / f"{source.stem}_corrected.fits"
     corrected.parent.mkdir(parents = True, exist_ok = True)
 
-    # CPL stores TELLURICCORR_PATH in one FITS card (max 33 chars) and calctrans reads it back,
-    # so hand molecfit a short /tmp symlink to the real prefix
     with TemporaryDirectory(dir = corrected.parent) as folder, \
          TemporaryDirectory(prefix = "mf-", dir = "/tmp") as short:
         work = Path(folder).resolve()
-        link = Path(short) / "p"
-        link.symlink_to(Path(telluriccorr_path).resolve())
-        if len(str(link)) > 33:
-            raise ValueError(f"TELLURICCORR_PATH too long for a FITS card: {link}")
+        link = short_prefix(telluriccorr_path, short)
         rescaled = work / f"{source.stem}_rescaled.fits"
 
         with fits.open(source, memmap = False) as hdus:
@@ -103,14 +121,12 @@ def run_molecfit(source, star_id, telluriccorr_path = None):
         ], f"--SLIT_WIDTH_VALUE={slit}",
            f"--TELLURICCORR_PATH={link}")
 
-        run_recipe("molecfit_calctrans", work, [
-            (source, "SCIENCE"),
-            (work / "ATM_PARAMETERS.fits", "ATM_PARAMETERS"),
-            (work / "BEST_FIT_PARAMETERS.fits", "BEST_FIT_PARAMETERS"),
-            (work / "MODEL_MOLECULES.fits", "MODEL_MOLECULES"),
-            (CALIB / "XSHOOTER_NIR_mapping_atmospheric.fits", "MAPPING_ATMOSPHERIC"),
-            (CALIB / "XSHOOTER_NIR_mapping_convolve.fits", "MAPPING_CONVOLVE"),
-        ])
+        if keep:
+            Path(keep).mkdir(parents = True, exist_ok = True)
+            for name in MODEL_PRODUCTS:
+                shutil.copy(work / f"{name}.fits", keep)
+
+        run_calctrans(source, work)
 
         run_recipe("molecfit_correct", work, [
             (source, "SCIENCE"),
