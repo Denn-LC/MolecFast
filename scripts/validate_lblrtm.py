@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run molecfit with stock LBLRTM and FasterLBLRTM on one spectrum and compare them over the full range.
 
-usage: validate_lblrtm.py SPECTRUM [--reference CORRECTED.fits] [--tol 1e-3] [--reuse]
+usage: uv run scripts/validate_lblrtm.py SPECTRUM [--out DIR] [--reference CORRECTED.fits] [--tol 1e-3] [--reuse]
 Exits non-zero if an executable check fails or stock-vs-fast max|d mtrans| >= tol, either end to end
 or with calctrans rerun on stock's fixed fit parameters (isolates LBLRTM from fit convergence).
 """
@@ -16,8 +16,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from astropy.io import fits
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from molecfast.molecfit import (ESO, FAST_LBLRTM, MODEL_PRODUCTS, ROOT, make_prefix,  # noqa: E402
+from molecfast.molecfit import (ESO, FAST_LBLRTM, MODEL_PRODUCTS, ROOT, make_prefix,
                                 run_calctrans, run_molecfit, short_prefix)
 
 MODEL = ROOT / "build/validate-model"
@@ -159,17 +158,18 @@ def main():
     ap.add_argument("spectrum", type = Path)
     ap.add_argument("--reference", type = Path)
     ap.add_argument("--tol", type = float, default = 1e-3)
+    ap.add_argument("--out", type = Path, default = Path("validation"), help = "output folder (stock/ and fast/ inside)")
     ap.add_argument("--reuse", action = "store_true", help = "compare existing products, skip molecfit runs")
     args = ap.parse_args()
 
     products, times, errors = {}, {}, []
     for label, target in (("stock", ESO / "bin/lblrtm"), ("fast", FAST_LBLRTM)):
         if args.reuse:
-            products[label] = Path("data/processed/validation") / label / f"{args.spectrum.stem}_corrected.fits"
+            products[label] = args.out / label / f"{args.spectrum.stem}_corrected.fits"
             continue
         prefix, log = traced_prefix(label, target)
         start = time.perf_counter()
-        products[label] = run_molecfit(args.spectrum, f"validation/{label}", prefix,
+        products[label] = run_molecfit(args.spectrum, args.out / label, prefix,
                                        keep = MODEL if label == "stock" else None)
         times[label] = time.perf_counter() - start
         print(f"[{label}] wall time {times[label]:.1f} s -> {products[label]}")
