@@ -182,7 +182,7 @@ def write_provenance(product, ran, lblrtm, standard):
 
 
 def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads = None,
-                 params = None, standard = None):
+                 params = None, standard = None, progress = None):
     """Telluric-correct one X-shooter VIS or NIR spectrum into out_dir/<stem>_corrected.fits.
 
     telluriccorr_path: prefix holding bin/lblrtm and bin/lnfl; None = FasterLBLRTM, ESO = stock.
@@ -193,8 +193,10 @@ def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads
     standard: telluric standard star of the same arm to fit the model on; None = fit source itself.
               shortcut: a batch with one standard refits it per spectrum; fit once and reuse the
               model products if such batches get big.
+    progress: optional callable, given each step's name ("model", "calctrans", "correct") as it starts.
     On failure the esorex logs are kept as out_dir/<stem>.failed.log.
     """
+    progress = progress or (lambda step: None)
     if telluriccorr_path is None:
         telluriccorr_path = make_prefix(FAST, FAST_LBLRTM)
     params = params or {}
@@ -223,6 +225,7 @@ def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads
         try:
             # ESO ships no VIS pixel-exclude table
             pix_exc = calib(arm, "range_pix_exc")
+            progress("model")
             ran = run_recipe("molecfit_model", work, [
                 (rescaled, "SCIENCE"),
                 (calib(arm, "molecules"), "MOLECULES"),
@@ -242,8 +245,10 @@ def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads
                 for name in MODEL_PRODUCTS:
                     shutil.copy(work / f"{name}.fits", keep)
 
+            progress("calctrans")
             ran += run_calctrans(source, work, threads, params.get("molecfit_calctrans"))
 
+            progress("correct")
             ran += run_recipe("molecfit_correct", work, [
                 (source, "SCIENCE"),
                 (work / "TELLURIC_CORR.fits", "TELLURIC_CORR"),

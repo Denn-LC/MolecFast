@@ -31,7 +31,8 @@ FIT_SETTINGS = {
 }
 REGION_PARAMS = {"include": "WAVE_INCLUDE", "exclude": "WAVE_EXCLUDE", "pixel": "PIXEL_EXCLUDE"}
 REGION_COLOURS = {"include": (60, 170, 60, 60), "exclude": (230, 140, 0, 70), "pixel": (200, 0, 200, 90)}
-MANAGED = {"TELLURICCORR_PATH"}  # set by MolecFast to pick the LBLRTM build
+MANAGED = {"TELLURICCORR_PATH"}
+STEPS = {"model": "fitting model", "calctrans": "computing transmission", "correct": "correcting"}  # set by MolecFast to pick the LBLRTM build
 ATLAS = mf.CALIB / "molecule_atlas_UVB-MIR_XSHOOTER_fixed-wlstep.fits"
 MOLECULE_COLOURS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#17becf", "#bcbd22"]
 
@@ -104,6 +105,7 @@ class Job:
         self.values = copy.deepcopy(self.base)
         self.standard = None
         self.status, self.seconds, self.error, self.future, self.started = "ready", None, None, None, None
+        self.step = None  # molecfit step running, set from the worker thread
         self.result = None
         self.output = None
         self.fitted_on = None  # standard the shown result's model was fitted on
@@ -199,6 +201,9 @@ class Window(QtWidgets.QMainWindow):
         self.build_log()
         self.status_label = QtWidgets.QLabel()
         self.statusBar().addPermanentWidget(self.status_label)
+        self.progress = QtWidgets.QProgressBar(maximum = 1000, minimumWidth = 320, visible = False)
+        self.statusBar().addPermanentWidget(self.progress)
+        self.batch, self.durations = [], {}  # durations: last run time per arm, for the estimate
 
         self.timer = QtCore.QTimer(self, interval = 1000, timeout = self.poll)
         self.timer.start()
@@ -433,6 +438,16 @@ class Window(QtWidgets.QMainWindow):
         row.addWidget(self.norm)
         row.addWidget(self.norm_degree)
         layout.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        self.mask = QtWidgets.QCheckBox("Hide corrected flux where transmission <", checked = True)
+        self.mask.setToolTip("Display only: dividing by a near-zero transmission gives huge spikes. "
+                             "The saved product keeps every pixel.")
+        self.mask.toggled.connect(self.replot)
+        self.mask_below = QtWidgets.QDoubleSpinBox(minimum = 0, maximum = 0.9, value = 0.1, singleStep = 0.05)
+        self.mask_below.valueChanged.connect(self.replot)
+        row.addWidget(self.mask)
+        row.addWidget(self.mask_below)
+        layout.addLayout(row)
         layout.addStretch()
         return page
 
@@ -487,7 +502,8 @@ class Window(QtWidgets.QMainWindow):
             f"{time.time() - job.started:.0f} s…" if job.status == "running" else "")
         for col, text in enumerate([job.path.name, job.object, job.arm,
                                     job.standard.name if job.standard else (job.fitted_on or ""),
-                                    job.status, seconds]):
+                                    f"running: {STEPS.get(job.step, 'starting')}" if job.status == "running"
+                                    else job.status, seconds]):
             item = self.files.item(row, col)
             if item is None:
                 self.files.setItem(row, col, QtWidgets.QTableWidgetItem(text))
@@ -567,15 +583,16 @@ class Window(QtWidgets.QMainWindow):
         threads = mf.lblrtm_threads()
         self.say(f"running {len(jobs)} spectra, {n} at a time, {threads} LBLRTM threads each, "
                  f"{self.lblrtm.currentText()}, output {self.out_dir}")
+        self.batch = [job for job in self.batch if job.status in ("running", "queued")] + jobs
         for job in jobs:
-            job.status, job.error, job.seconds = "queued", None, None
+            job.status, job.error, job.seconds, job.step = "queued", None, None, None
             job.future = self.pool.submit(self.run_one, job, prefix, threads, job.run_params(), job.standard)
             self.update_row(job)
 
     def run_one(self, job, prefix, threads, params, standard):
         job.status, job.started = "running", time.time()
         return mf.run_molecfit(job.path, self.out_dir, prefix, threads = threads, params = params,
-                               standard = standard)
+                               standard = standard, progress = lambda step: setattr(job, "step", step))
 
     def cancel(self):
         for job in self.jobs:
@@ -593,6 +610,7 @@ class Window(QtWidgets.QMainWindow):
                     try:
                         job.load_result(job.future.result())
                         job.status = "done"
+                        self.durations[job.arm] = job.seconds
                         self.say(f"{job.path.name}: done in {job.seconds:.0f} s -> {job.output}")
                     except Exception as error:
                         job.status, job.error = "failed", error
@@ -601,8 +619,38 @@ class Window(QtWidgets.QMainWindow):
                         self.refresh_results()
                         self.replot()
                 self.update_row(job)
+        self.show_progress()
         self.status_label.setText(f"{busy} queued/running · {mf.cpus()} CPUs · "
                                   f"{mf.lblrtm_threads()} LBLRTM threads per run")
+
+    def fraction(self, job):
+        """Estimated share of job done: time against the last run of its arm, else by molecfit step."""
+        if job.status in ("done", "failed", "cancelled"):
+            return 1.0
+        if job.status != "running":
+            return 0.0
+        expected = self.durations.get(job.arm)
+        if expected:
+            return min(0.99, (time.time() - job.started) / expected)
+        return list(STEPS).index(job.step) / len(STEPS) if job.step in STEPS else 0.0
+
+    def show_progress(self):
+        if not self.batch:
+            return
+        done = sum(job.status in ("done", "failed", "cancelled") for job in self.batch)
+        share = sum(self.fraction(job) for job in self.batch)
+        self.progress.setVisible(True)
+        self.progress.setValue(round(1000 * share / len(self.batch)))
+        text = f"{done}/{len(self.batch)} spectra"
+        left = [(1 - self.fraction(job)) * self.durations[job.arm] for job in self.batch
+                if job.status in ("running", "queued") and job.arm in self.durations]
+        busy = sum(job.status in ("running", "queued") for job in self.batch)
+        if busy and len(left) == busy:
+            # shortcut: assumes the queued work spreads evenly over the parallel slots
+            text += f" · ~{sum(left) / max(1, self.pool_jobs):.0f} s left"
+        elif busy:
+            text += " · estimate after the first run of each arm"
+        self.progress.setFormat(text)
 
     # ---- parameters
 
@@ -1039,10 +1087,17 @@ class Window(QtWidgets.QMainWindow):
         pen = lambda colour, width = 1, style = Qt.PenStyle.SolidLine: pg.mkPen(colour, width = width, style = style)
 
         result = job.result
-        if result and result["TELLURIC_DATA"] is not None and show["corrected"]:
-            plots.flux.plot(wave, result["corrected"] / job.scale / norm, pen = pen("#000", 1), name = "corrected")
+        # before = light grey behind, after = dark blue on top, so the two read apart at a glance
         if show["input"]:
-            plots.flux.plot(wave, flux / norm, pen = pen("#1f4e9c"), name = "input")
+            plots.flux.plot(wave, flux / norm, pen = pen("#b4b4b4"), name = "input (before)")
+        if result and result["TELLURIC_DATA"] is not None and show["corrected"]:
+            corrected = result["corrected"] / job.scale / norm
+            name = "corrected (after)"
+            trans = np.asarray(result["TELLURIC_DATA"]["mtrans"], float)
+            if self.mask.isChecked() and len(trans) == len(wave):
+                corrected = np.where(trans >= self.mask_below.value(), corrected, np.nan)
+                name += f", T ≥ {self.mask_below.value():g}"
+            plots.flux.plot(wave, corrected, pen = pen("#0b3d91", 1.3), name = name, connect = "finite")
         if show["bad"]:
             bad = job.qual != 0
             plots.flux.plot(wave[bad], (flux / norm)[bad], pen = None, symbol = "x", symbolSize = 4,
