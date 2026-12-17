@@ -2,7 +2,8 @@ import os
 import shutil
 import subprocess
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -181,8 +182,38 @@ def write_provenance(product, ran, lblrtm, standard):
             hdus[0].header["HIERARCH MOLECFAST STANDARD"] = Path(standard).name  # telluric model fitted on this
 
 
+def output_path(source, out_dir):
+    return Path(out_dir) / f"{Path(source).stem}_corrected.fits"
+
+
+def duplicate_outputs(sources, out_dir):
+    """{output: [sources]} for outputs more than one source would write (same file name)."""
+    by_output = {}
+    for source in sources:
+        by_output.setdefault(output_path(source, out_dir), []).append(Path(source))
+    return {out: srcs for out, srcs in by_output.items() if len(srcs) > 1}
+
+
+@contextmanager
+def claim(path, overwrite):
+    """One run at a time writes path, across threads and processes (an O_EXCL lock file next to it);
+    an existing path is refused unless overwrite."""
+    lock = path.with_name(path.name + ".lock")
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        raise FileExistsError(f"{path.name} is being written by another run "
+                              f"(if none is running, a crashed run left {lock}: delete it)") from None
+    try:
+        if path.exists() and not overwrite:
+            raise FileExistsError(f"{path} exists; pass --overwrite (GUI: confirm) to replace it")
+        yield
+    finally:
+        lock.unlink(missing_ok = True)
+
+
 def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads = None,
-                 params = None, standard = None, progress = None):
+                 params = None, standard = None, progress = None, overwrite = False):
     """Telluric-correct one X-shooter VIS or NIR spectrum into out_dir/<stem>_corrected.fits.
 
     telluriccorr_path: prefix holding bin/lblrtm and bin/lnfl; None = FasterLBLRTM, ESO = stock.
@@ -194,6 +225,7 @@ def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads
               shortcut: a batch with one standard refits it per spectrum; fit once and reuse the
               model products if such batches get big.
     progress: optional callable, given each step's name ("model", "calctrans", "correct") as it starts.
+    overwrite: replace an existing output; otherwise FileExistsError before anything runs.
     On failure the esorex logs are kept as out_dir/<stem>.failed.log.
     """
     progress = progress or (lambda step: None)
@@ -203,7 +235,7 @@ def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads
     source = Path(source).resolve()
     fit_on = Path(standard).resolve() if standard else source
     out_dir = Path(out_dir)
-    corrected = out_dir / f"{source.stem}_corrected.fits"
+    corrected = output_path(source, out_dir)
     out_dir.mkdir(parents = True, exist_ok = True)
 
     header = fits.getheader(source)
@@ -215,7 +247,7 @@ def run_molecfit(source, out_dir, telluriccorr_path = None, keep = None, threads
     else:
         fit_header = header
 
-    with TemporaryDirectory(dir = out_dir) as folder, \
+    with claim(corrected, overwrite), TemporaryDirectory(dir = out_dir) as folder, \
          TemporaryDirectory(prefix = "mf-", dir = "/tmp") as short:
         work = Path(folder).resolve()
         link = short_prefix(telluriccorr_path, short)
@@ -290,17 +322,22 @@ def mem_jobs():
     return 1
 
 
-def run_many(sources, out_dir, jobs = None, **options):
+def run_many(sources, out_dir, jobs = None, on_done = None, **options):
     """Correct many spectra, jobs at a time (None = auto); options go to run_molecfit.
-    Returns {source: output path or exception}."""
+    on_done(source, result) is called as each finishes. Returns {source: output path or exception}."""
     sources = [Path(s) for s in sources]
+    clashes = duplicate_outputs(sources, out_dir)
+    if clashes:
+        raise ValueError("these inputs would write the same output file; rename them or use separate "
+                         "output folders:\n" + "\n".join(f"  {out.name}: {', '.join(map(str, srcs))}"
+                                                        for out, srcs in clashes.items()))
     jobs = jobs or default_jobs(len(sources), out_dir)
     if disk_jobs(out_dir) < jobs:
         print(f"warning: {out_dir} has room for {disk_jobs(out_dir)} runs at once "
-              f"(~{WORK_PEAK_BYTES // 2 ** 30} GB scratch each), {jobs} requested; runs may fail")
+              f"(~{WORK_PEAK_BYTES // 2 ** 30} GB scratch each), {jobs} requested; runs may fail", flush = True)
     if mem_jobs() < jobs:
         print(f"warning: memory available for {mem_jobs()} runs at once "
-              f"(~{MEM_PEAK_BYTES // 2 ** 30} GB each), {jobs} requested; runs may fail")
+              f"(~{MEM_PEAK_BYTES // 2 ** 30} GB each), {jobs} requested; runs may fail", flush = True)
     threads = lblrtm_threads()
 
     def one(source):
@@ -310,7 +347,11 @@ def run_many(sources, out_dir, jobs = None, **options):
             return error
 
     with ThreadPoolExecutor(jobs) as pool:
-        return dict(zip(sources, pool.map(one, sources)))
+        futures = {pool.submit(one, source): source for source in sources}
+        for future in as_completed(futures):
+            if on_done:
+                on_done(futures[future], future.result())
+    return {source: future.result() for future, source in futures.items()}
 
 
 def default_jobs(n_files, out_dir):

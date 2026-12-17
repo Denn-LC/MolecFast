@@ -31,8 +31,8 @@ FIT_SETTINGS = {
 }
 REGION_PARAMS = {"include": "WAVE_INCLUDE", "exclude": "WAVE_EXCLUDE", "pixel": "PIXEL_EXCLUDE"}
 REGION_COLOURS = {"include": (60, 170, 60, 60), "exclude": (230, 140, 0, 70), "pixel": (200, 0, 200, 90)}
-MANAGED = {"TELLURICCORR_PATH"}
-STEPS = {"model": "fitting model", "calctrans": "computing transmission", "correct": "correcting"}  # set by MolecFast to pick the LBLRTM build
+MANAGED = {"TELLURICCORR_PATH"}  # set by MolecFast to pick the LBLRTM build
+STEPS = {"model": "fitting model", "calctrans": "computing transmission", "correct": "correcting"}
 ATLAS = mf.CALIB / "molecule_atlas_UVB-MIR_XSHOOTER_fixed-wlstep.fits"
 MOLECULE_COLOURS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#17becf", "#bcbd22"]
 
@@ -84,6 +84,17 @@ def table_or_none(hdus, name):
     return Table.read(hdus[name]) if name in hdus else None
 
 
+def recorded_source(product):
+    """The input spectrum a MolecFast output records it was made from; None if it has no record."""
+    with fits.open(product) as hdus:
+        if "MOLECFAST_PARAMETERS" not in hdus:
+            return None
+        for row in hdus["MOLECFAST_PARAMETERS"].data:
+            if row["recipe"].strip() == "molecfit_correct" and row["parameter"].strip() == "SOF SCIENCE":
+                return row["value"].strip()
+    return None
+
+
 # ---------------------------------------------------------------- one spectrum
 
 class Job:
@@ -106,6 +117,7 @@ class Job:
         self.standard = None
         self.status, self.seconds, self.error, self.future, self.started = "ready", None, None, None, None
         self.step = None  # molecfit step running, set from the worker thread
+        self.run_dir = None  # output folder of the latest run (the field can change while it runs)
         self.result = None
         self.output = None
         self.fitted_on = None  # standard the shown result's model was fitted on
@@ -174,6 +186,7 @@ class Plots(pg.GraphicsLayoutWidget):
             plot.addLegend(offset = (-10, 10), labelTextSize = "9pt", labelTextColor = "#222",
                            brush = pg.mkBrush(255, 255, 255, 210), pen = pg.mkPen("#bbb"))
             plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.getAxis("left").enableAutoSIPrefix(False)
         self.trans.setLabel("bottom", "wavelength (nm)")
         self.resid.setXLink(self.flux)
         self.trans.setXLink(self.flux)
@@ -239,6 +252,7 @@ class Window(QtWidgets.QMainWindow):
         bar.addAction("Run selected", lambda: self.run(self.selected_jobs()))
         bar.addAction("Run all", lambda: self.run(self.jobs))
         bar.addAction("Cancel queued", self.cancel)
+        bar.addAction("Export plot…", self.export_plot)
         bar.addSeparator()
         bar.addWidget(QtWidgets.QLabel(" Drag on plot adds: "))
         self.mode = QtWidgets.QComboBox()
@@ -438,6 +452,9 @@ class Window(QtWidgets.QMainWindow):
         row.addWidget(self.norm)
         row.addWidget(self.norm_degree)
         layout.addLayout(row)
+        self.resid_full = QtWidgets.QCheckBox("Full residual range (default: 1st-99th percentile, clipping noted)")
+        self.resid_full.toggled.connect(self.replot)
+        layout.addWidget(self.resid_full)
         row = QtWidgets.QHBoxLayout()
         self.mask = QtWidgets.QCheckBox("Hide corrected flux where transmission <", checked = True)
         self.mask.setToolTip("Display only: dividing by a near-zero transmission gives huge spikes. "
@@ -486,10 +503,15 @@ class Window(QtWidgets.QMainWindow):
             except Exception as error:
                 self.say(f"skipped {Path(name).name}: {error}")
                 continue
-            existing = self.out_dir / f"{job.path.stem}_corrected.fits"
+            existing = mf.output_path(job.path, self.out_dir)
             if existing.exists():
-                job.load_result(existing)
-                job.status = "done (earlier)"
+                source = recorded_source(existing)
+                if source in (None, str(job.path)):
+                    job.load_result(existing)
+                    job.status = "done (earlier)" if source else "done (earlier, source not recorded)"
+                else:
+                    self.say(f"{existing.name} in the output folder was made from {source}, "
+                             f"not {job.path}: not shown, and a run here needs confirmation to replace it")
             self.jobs.append(job)
             self.files.insertRow(self.files.rowCount())
             self.update_row(job)
@@ -551,7 +573,7 @@ class Window(QtWidgets.QMainWindow):
 
     def show_failure(self):
         for job in self.selected_jobs():
-            log = self.out_dir / f"{job.path.stem}.failed.log"
+            log = (job.run_dir or self.out_dir) / f"{job.path.stem}.failed.log"
             if log.exists():
                 view = QtWidgets.QPlainTextEdit(log.read_text(), readOnly = True)
                 view.setWindowTitle(log.name)
@@ -573,8 +595,26 @@ class Window(QtWidgets.QMainWindow):
         jobs = [job for job in jobs if job.status not in ("running", "queued")]
         if not jobs:
             return
-        self.out_dir = Path(self.out_edit.text())
-        n = self.jobs_spin.value() or mf.default_jobs(len(jobs), self.out_dir)
+        self.out_dir = out_dir = Path(self.out_edit.text()).resolve()
+        # same output file twice (same file name, or already queued/running there): refuse the batch
+        taken = {mf.output_path(j.path, j.run_dir): j for j in self.jobs if j.status in ("running", "queued")}
+        clashes = []
+        for job in jobs:
+            out = mf.output_path(job.path, out_dir)
+            if out in taken:
+                clashes.append(f"{out.name}:\n  {taken[out].path}\n  {job.path}")
+            taken[out] = job
+        if clashes:
+            QtWidgets.QMessageBox.warning(self, "Same output file", "These would write the same output file; "
+                                          "run them into different output folders:\n\n" + "\n".join(clashes))
+            return
+        existing = [mf.output_path(j.path, out_dir).name for j in jobs if mf.output_path(j.path, out_dir).exists()]
+        if existing and QtWidgets.QMessageBox.question(
+                self, "Replace results?", f"{len(existing)} output file(s) in {out_dir} already exist and will be "
+                "replaced:\n\n" + "\n".join(existing[:15]) + ("\n…" if len(existing) > 15 else "")
+        ) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        n = self.jobs_spin.value() or mf.default_jobs(len(jobs), out_dir)
         if self.pool is None or self.pool_jobs != n:
             if self.pool is not None:
                 self.pool.shutdown(wait = False)
@@ -585,14 +625,15 @@ class Window(QtWidgets.QMainWindow):
                  f"{self.lblrtm.currentText()}, output {self.out_dir}")
         self.batch = [job for job in self.batch if job.status in ("running", "queued")] + jobs
         for job in jobs:
-            job.status, job.error, job.seconds, job.step = "queued", None, None, None
-            job.future = self.pool.submit(self.run_one, job, prefix, threads, job.run_params(), job.standard)
+            job.status, job.error, job.seconds, job.step, job.run_dir = "queued", None, None, None, out_dir
+            job.future = self.pool.submit(self.run_one, job, out_dir, prefix, threads, job.run_params(),
+                                          job.standard, mf.output_path(job.path, out_dir).name in existing)
             self.update_row(job)
 
-    def run_one(self, job, prefix, threads, params, standard):
+    def run_one(self, job, out_dir, prefix, threads, params, standard, overwrite):
         job.status, job.started = "running", time.time()
-        return mf.run_molecfit(job.path, self.out_dir, prefix, threads = threads, params = params,
-                               standard = standard, progress = lambda step: setattr(job, "step", step))
+        return mf.run_molecfit(job.path, out_dir, prefix, threads = threads, params = params, standard = standard,
+                               progress = lambda step: setattr(job, "step", step), overwrite = overwrite)
 
     def cancel(self):
         for job in self.jobs:
@@ -751,11 +792,14 @@ class Window(QtWidgets.QMainWindow):
         used = job.result and job.result["MOLECFAST_PARAMETERS"]
         if used is None:
             return self.say("no MolecFast output with a parameter record for this spectrum")
-        for row in used:
-            recipe, name, value = (str(row[c]).strip() for c in ("recipe", "parameter", "value"))
+        self.apply_values(job, [(str(row[c]).strip() for c in ("recipe", "parameter", "value")) for row in used])
+        self.say(f"{job.path.name}: parameters set to those of {job.output.name}")
+
+    def apply_values(self, job, rows):
+        """Set (recipe, parameter, value) rows this recipe version knows; MolecFast-managed ones are skipped."""
+        for recipe, name, value in rows:
             if recipe in job.values and name in job.values[recipe] and name not in MANAGED:
                 job.values[recipe][name] = value
-        self.say(f"{job.path.name}: parameters set to those of {job.output.name}")
         self.refresh_params()
         self.replot()
 
@@ -796,12 +840,8 @@ class Window(QtWidgets.QMainWindow):
         saved = json.loads(Path(name).read_text())
         if saved.get("arm") != self.job.arm:
             self.say(f"{Path(name).name} is for {saved.get('arm')}, this spectrum is {self.job.arm}; loaded anyway")
-        for recipe, values in saved["parameters"].items():
-            for key, value in values.items():
-                if recipe in self.job.values and key in self.job.values[recipe] and key not in MANAGED:
-                    self.job.values[recipe][key] = value
-        self.refresh_params()
-        self.replot()
+        self.apply_values(self.job, [(recipe, key, value) for recipe, values in saved["parameters"].items()
+                                     for key, value in values.items()])
 
     # ---- molecules
 
@@ -1026,8 +1066,8 @@ class Window(QtWidgets.QMainWindow):
         bfp = job.result["BEST_FIT_PARAMETERS"]
         fit = {str(r["parameter"]).strip(): (float(r["value"]), float(r["uncertainty"])) for r in bfp if r["parameter"]}
         get = lambda k: fit.get(k, (float("nan"),))[0]
-        lblrtm = fits.getheader(job.output).get("MOLECFAST LBLRTM", "unknown")
-        standard = fits.getheader(job.output).get("MOLECFAST STANDARD")
+        header = fits.getheader(job.output)
+        lblrtm, standard = header.get("MOLECFAST LBLRTM", "unknown"), header.get("MOLECFAST STANDARD")
         self.summary.setText(
             f"<b>{job.output.name}</b><br>"
             f"χ² {get('best_chi2'):.6g} (reduced {get('reduced_chi2'):.4g}), {get('iterations'):.0f} iterations, "
@@ -1068,8 +1108,48 @@ class Window(QtWidgets.QMainWindow):
             return lam_um / np.median(np.asarray(data["lambda"]) / (self.job.wave * self.job.micron()))
         return vac_to_air(lam_um) if self.job.get("WAVELENGTH_FRAME").upper().startswith("AIR") else lam_um
 
+    def scale_residuals(self, values):
+        """1st-99th percentile y range, so single outliers do not flatten the rest; says when it clips."""
+        if self.resid_full.isChecked() or values.size == 0:
+            return
+        low, high = np.percentile(values, [1, 99])
+        pad = 0.25 * (high - low) or abs(high) or 1.0
+        low, high = low - pad, high + pad
+        clipped = int(((values < low) | (values > high)).sum())
+        self.plots.resid.setYRange(low, high, padding = 0)
+        if clipped:
+            # in the axis label, not a plot title: a pyqtgraph title errors on interpreter exit
+            self.plots.resid.setLabel("left", f"residual ({clipped} clipped)", color = "#a00")
+            self.plots.resid.getAxis("left").setToolTip(
+                f"{clipped} of {values.size} residuals are outside this 1st-99th percentile view. "
+                "Display › Full residual range shows all.")
+
+    def export_plot(self):
+        stem = self.job.path.stem if self.job else "molecfast"
+        name, kind = QtWidgets.QFileDialog.getSaveFileName(self, "Export plot", f"{stem}_plot.pdf",
+                                                           "PDF, vector (*.pdf);;PNG (*.png)")
+        if not name:
+            return
+        if not name.lower().endswith((".pdf", ".png")):
+            name += ".png" if "png" in kind.lower() else ".pdf"
+        if name.lower().endswith(".png"):
+            ok = self.plots.grab().save(name)
+        else:
+            size = self.plots.size()
+            writer = QtGui.QPdfWriter(name)
+            writer.setPageSize(QtGui.QPageSize(QtCore.QSizeF(size.width(), size.height()), QtGui.QPageSize.Unit.Point))
+            writer.setPageMargins(QtCore.QMarginsF(0, 0, 0, 0))
+            writer.setResolution(72)  # 1 widget pixel = 1 pt
+            painter = QtGui.QPainter(writer)
+            self.plots.render(painter)
+            ok = painter.end()
+        self.say(f"plot saved to {name}" if ok else f"could not write {name}")
+
     def replot(self, *_, autorange = False):
         plots = self.plots
+        plots.resid.setLabel("left", "residual")
+        plots.resid.getAxis("left").setToolTip("")
+        plots.resid.enableAutoRange(axis = "y")
         for plot in (plots.flux, plots.resid, plots.trans):
             plot.clear()
             plot.legend.clear() if plot.legend else None
@@ -1125,6 +1205,7 @@ class Window(QtWidgets.QMainWindow):
                     plots.resid.plot(lam, res / fitted_norm, pen = pen("#2ca02c"), name = "fitted - model",
                                      connect = "finite")
                     plots.resid.addLine(y = 0, pen = pen("#999"))
+                    self.scale_residuals((res / fitted_norm)[np.isfinite(res)])
             if data is not None:
                 if show["trans"]:
                     plots.trans.plot(self.pixel_wave(data), data["mtrans"], pen = pen("#9467bd", 1.2),

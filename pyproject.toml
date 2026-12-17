@@ -3,6 +3,7 @@ name = "molecfast"
 version = "0.1.0"
 description = "Faster, easier Molecfit telluric correction using FasterLBLRTM"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "astropy>=6.0",
