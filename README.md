@@ -6,7 +6,7 @@ A faster, easier to use Molecfit. MolecFast runs ESO's
 with the same results as stock Molecfit (max transmission difference ~1e-8 at identical fit
 parameters). See [Benchmarks](#benchmarks) for what was measured and its limits.
 
-Status: development release, for testing.
+Status: development release, for testing. Please report problems and validation results as GitHub issues.
 
 Supported input: X-shooter VIS and NIR 1D spectra (ESO Phase 3 / IDP format).
 
@@ -28,10 +28,8 @@ that uses MolecFast.
 Needs Linux on x86-64 with AVX2 and FMA (any CPU from about 2013 on), an ESO Molecfit 4.4.x
 install (`esorex`), `gfortran` 10+, `make` and [uv](https://docs.astral.sh/uv/).
 
-Until the development release is merged into `main`, install from the `development` branch:
-
 ```sh
-git clone --recursive --branch development https://github.com/Denn-LC/MolecFast
+git clone --recursive https://github.com/Denn-LC/MolecFast
 cd MolecFast
 make -C external/FasterLBLRTM dist     # builds external/FasterLBLRTM/dist/lblrtm
 uv sync                                # CLI; add --extra gui for the GUI
